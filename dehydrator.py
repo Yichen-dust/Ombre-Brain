@@ -47,6 +47,7 @@ DEHYDRATE_PROMPT = """你是一个信息压缩专家。请将以下内容脱水�
 3. 保留所有待办/未完成事项
 4. 关键数字、日期、名称必须保留
 5. 目标压缩率 > 70%
+6. 从原文中挑出1~2句最有力/最有温度的原话，原封不动放入raw_quote（不改写不总结）
 
 输出格式（纯 JSON，无其他内容）：
 {
@@ -54,7 +55,8 @@ DEHYDRATE_PROMPT = """你是一个信息压缩专家。请将以下内容脱水�
   "emotion_state": "当前情绪关键词",
   "todos": ["待办1", "待办2"],
   "keywords": ["关键词1", "关键词2"],
-  "summary": "50字以内的核心总结"
+  "summary": "50字以内的核心总结",
+  "raw_quote": ["原文中最有力的一句话"]
 }"""
 
 
@@ -542,14 +544,16 @@ class Dehydrator:
                 {"role": "system", "content": DIGEST_PROMPT},
                 {"role": "user", "content": content[:5000]},
             ],
-            max_tokens=2048,
+            max_tokens=4096,
             temperature=0.0,
+            response_format={"type": "json_object"},
         )
         if not response.choices:
             return []
         raw = response.choices[0].message.content or ""
         if not raw.strip():
             return []
+        logger.debug(f"digest raw response ({len(raw)} chars): {raw[:200]}")
         return self._parse_digest(raw)
 
     # ---------------------------------------------------------
@@ -567,8 +571,17 @@ class Dehydrator:
                 cleaned = cleaned.split("\n", 1)[-1].rsplit("```", 1)[0]
             items = json.loads(cleaned)
         except (json.JSONDecodeError, IndexError, ValueError):
-            logger.warning(f"Diary digest JSON parse failed / JSON 解析失败: {raw[:200]}")
-            return []
+            # Fallback: try to extract JSON array with regex
+            match = re.search(r'\[.*\]', raw, re.DOTALL)
+            if match:
+                try:
+                    items = json.loads(match.group())
+                except (json.JSONDecodeError, ValueError):
+                    logger.warning(f"Diary digest JSON parse failed (regex fallback also failed) / JSON 解析失败: {raw[:500]}")
+                    return []
+            else:
+                logger.warning(f"Diary digest JSON parse failed (no array found) / JSON 解析失败: {raw[:500]}")
+                return []
 
         if not isinstance(items, list):
             return []

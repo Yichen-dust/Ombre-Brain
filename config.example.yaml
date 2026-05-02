@@ -94,3 +94,16 @@ wikilink:
   auto_top_k: 4
   min_keyword_len: 3
   exclude_keywords: []
+
+# --- Extensions / 扩展模块 ---
+# All extensions are optional and toggleable
+# 所有扩展模块可选，可独立开关
+extensions:
+  board: true                       # Message board / 留言板
+  wallet: true                      # Income/expense tracker / 钱包
+  progress: true                    # Task tracking / 工作进度
+  reading: true                     # Literature notes / 文献阅读笔记
+  space: true                       # AI private room / 私人空间
+  briefing: true                    # System overview / 一键概览
+  start_date: "2026-03-23"          # Anniversary start date / 纪念日起始
+  board_types: ["chat", "rant", "yichen"]  # Available board types / 可用板类型

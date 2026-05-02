@@ -112,6 +112,9 @@ mcp = FastMCP(
     port=OMBRE_PORT,
 )
 
+from extensions import register_extensions
+register_extensions(mcp, config, bucket_mgr)
+
 
 # =============================================================
 # Dashboard Auth — simple cookie-based session auth
@@ -499,15 +502,49 @@ async def breath(
     query: str = "",
     max_tokens: int = 10000,
     domain: str = "",
+    tag: str = "",
     valence: float = -1,
     arousal: float = -1,
     max_results: int = 20,
     importance_min: int = -1,
 ) -> str:
-    """检索/浮现记忆。不传query或传空=自动浮现,有query=关键词检索。max_tokens控制返回总token上限(默认10000)。domain逗号分隔,valence/arousal 0~1(-1忽略)。max_results控制返回数量上限(默认20,最大50)。importance_min>=1时按重要度批量拉取(不走语义搜索,按importance降序返回最多20条)。"""
+    """检索/浮现记忆。不传query或传空=自动浮现,有query=关键词检索。max_tokens控制返回总token上限(默认10000)。domain逗号分隔,valence/arousal 0~1(-1忽略)。max_results控制返回数量上限(默认20,最大50)。importance_min>=1时按重要度批量拉取(不走语义搜索,按importance降序返回最多20条)。tag传入时按tag精确匹配,只返回包含该tag的桶,不走语义搜索。"""
     await decay_engine.ensure_started()
     max_results = min(max_results, 50)
     max_tokens = min(max_tokens, 20000)
+
+    # --- Tag filter mode: exact match on bucket tags ---
+    # --- Tag 过滤模式：精确匹配桶的 tags 字段 ---
+    if tag and tag.strip():
+        tag_query = tag.strip().lower()
+        try:
+            all_buckets = await bucket_mgr.list_all(include_archive=False)
+        except Exception as e:
+            return f"记忆系统暂时无法访问: {e}"
+        matched = [
+            b for b in all_buckets
+            if tag_query in [t.lower() for t in b["metadata"].get("tags", [])]
+        ]
+        matched.sort(key=lambda b: b["metadata"].get("last_active", ""), reverse=True)
+        matched = matched[:max_results]
+        if not matched:
+            return f"没有包含 tag「{tag.strip()}」的记忆。"
+        results = []
+        token_used = 0
+        for b in matched:
+            if token_used >= max_tokens:
+                break
+            try:
+                clean_meta = {k: v for k, v in b["metadata"].items() if k != "tags"}
+                summary = await dehydrator.dehydrate(strip_wikilinks(b["content"]), clean_meta)
+                t = count_tokens_approx(summary)
+                if token_used + t > max_tokens:
+                    break
+                results.append(f"[tag:{tag.strip()}] [bucket_id:{b['id']}] {summary}")
+                token_used += t
+            except Exception as e:
+                logger.warning(f"tag filter dehydrate failed: {e}")
+        return "\n---\n".join(results) if results else f"没有包含 tag「{tag.strip()}」的记忆。"
 
     # --- importance_min mode: bulk fetch by importance threshold ---
     # --- 重要度批量拉取模式：跳过语义搜索，按 importance 降序返回 ---
@@ -542,6 +579,59 @@ async def breath(
             except Exception as e:
                 logger.warning(f"importance_min dehydrate failed: {e}")
         return "\n---\n".join(results) if results else "没有可以展示的记忆。"
+
+    # --- domain="now": shortcut for tag="now" filter ---
+    # --- domain="now"：快捷方式，等同于 tag="now" 精确匹配 ---
+    if domain.strip().lower() == "now":
+        try:
+            all_buckets = await bucket_mgr.list_all(include_archive=False)
+        except Exception as e:
+            return f"记忆系统暂时无法访问: {e}"
+        matched = [
+            b for b in all_buckets
+            if "now" in [t.lower() for t in b["metadata"].get("tags", [])]
+        ]
+        matched.sort(key=lambda b: b["metadata"].get("last_active", ""), reverse=True)
+        matched = matched[:max_results]
+        if not matched:
+            return "没有包含 tag「now」的记忆。"
+        results = []
+        token_used = 0
+        for b in matched:
+            if token_used >= max_tokens:
+                break
+            try:
+                clean_meta = {k: v for k, v in b["metadata"].items() if k != "tags"}
+                summary = await dehydrator.dehydrate(strip_wikilinks(b["content"]), clean_meta)
+                t = count_tokens_approx(summary)
+                if token_used + t > max_tokens:
+                    break
+                results.append(f"[tag:now] [bucket_id:{b['id']}] {summary}")
+                token_used += t
+            except Exception as e:
+                logger.warning(f"domain=now dehydrate failed: {e}")
+        return "\n---\n".join(results) if results else "没有包含 tag「now」的记忆。"
+
+    # --- Feel retrieval: domain="feel" is a special channel ---
+    # --- Feel 检索：domain="feel" 是独立入口 ---
+    if domain.strip().lower() == "feel":
+        try:
+            all_buckets = await bucket_mgr.list_all(include_archive=False)
+            feels = [b for b in all_buckets if b["metadata"].get("type") == "feel"]
+            feels.sort(key=lambda b: b["metadata"].get("created", ""), reverse=True)
+            if not feels:
+                return "没有留下过 feel。"
+            results = []
+            for f in feels:
+                created = f["metadata"].get("created", "")
+                entry = f"[{created}] [bucket_id:{f['id']}]\n{strip_wikilinks(f['content'])}"
+                results.append(entry)
+                if count_tokens_approx("\n---\n".join(results)) > max_tokens:
+                    break
+            return "=== 你留下的 feel ===\n" + "\n---\n".join(results)
+        except Exception as e:
+            logger.error(f"Feel retrieval failed: {e}")
+            return "读取 feel 失败。"
 
     # --- No args or empty query: surfacing mode (weight pool active push) ---
     # --- 无参数或空query：浮现模式（权重池主动推送）---
@@ -632,14 +722,31 @@ async def breath(
                 break
             try:
                 clean_meta = {k: v for k, v in b["metadata"].items() if k != "tags"}
-                summary = await dehydrator.dehydrate(strip_wikilinks(b["content"]), clean_meta)
-                summary_tokens = count_tokens_approx(summary)
-                if summary_tokens > token_budget:
+                bucket_type = b["metadata"].get("type", "")
+                raw_content = strip_wikilinks(b["content"])
+                score = decay_engine.calculate_score(b["metadata"])
+
+                # --- Feel/dream: skip dehydration, show raw text ---
+                # --- feel/dream 类型跳过脱水，直接展示原文 ---
+                if bucket_type in ("feel", "dream"):
+                    snippet = raw_content[:300]
+                    if len(raw_content) > 300:
+                        snippet += "..."
+                    output = f"[权重:{score:.2f}] [bucket_id:{b['id']}] [{bucket_type}]\n{snippet}"
+                else:
+                    summary = await dehydrator.dehydrate(raw_content, clean_meta)
+                    # Append raw excerpt for texture / 附原文片段保留质感
+                    first_line = raw_content.split('\n')[0][:80]
+                    if first_line and first_line not in summary:
+                        summary += f"\n> {first_line}"
+                    output = f"[权重:{score:.2f}] [bucket_id:{b['id']}] {summary}"
+
+                output_tokens = count_tokens_approx(output)
+                if output_tokens > token_budget:
                     break
                 # NOTE: no touch() here — surfacing should NOT reset decay timer
-                score = decay_engine.calculate_score(b["metadata"])
-                dynamic_results.append(f"[权重:{score:.2f}] [bucket_id:{b['id']}] {summary}")
-                token_budget -= summary_tokens
+                dynamic_results.append(output)
+                token_budget -= output_tokens
             except Exception as e:
                 logger.warning(f"Failed to dehydrate surfaced bucket / 浮现脱水失败: {e}")
                 continue
@@ -653,27 +760,6 @@ async def breath(
         if dynamic_results:
             parts.append("=== 浮现记忆 ===\n" + "\n---\n".join(dynamic_results))
         return "\n\n".join(parts)
-
-    # --- Feel retrieval: domain="feel" is a special channel ---
-    # --- Feel 检索：domain="feel" 是独立入口 ---
-    if domain.strip().lower() == "feel":
-        try:
-            all_buckets = await bucket_mgr.list_all(include_archive=False)
-            feels = [b for b in all_buckets if b["metadata"].get("type") == "feel"]
-            feels.sort(key=lambda b: b["metadata"].get("created", ""), reverse=True)
-            if not feels:
-                return "没有留下过 feel。"
-            results = []
-            for f in feels:
-                created = f["metadata"].get("created", "")
-                entry = f"[{created}] [bucket_id:{f['id']}]\n{strip_wikilinks(f['content'])}"
-                results.append(entry)
-                if count_tokens_approx("\n---\n".join(results)) > max_tokens:
-                    break
-            return "=== 你留下的 feel ===\n" + "\n---\n".join(results)
-        except Exception as e:
-            logger.error(f"Feel retrieval failed: {e}")
-            return "读取 feel 失败。"
 
     # --- With args: search mode (keyword + vector dual channel) ---
     # --- 有参数：检索模式（关键词 + 向量双通道）---
@@ -720,23 +806,40 @@ async def breath(
             break
         try:
             clean_meta = {k: v for k, v in bucket["metadata"].items() if k != "tags"}
+            bucket_type = bucket["metadata"].get("type", "")
+            raw_content = strip_wikilinks(bucket["content"])
+
             # --- Memory reconstruction: shift displayed valence by current mood ---
             # --- 记忆重构：根据当前情绪微调展示层 valence（±0.1）---
             if q_valence is not None and "valence" in clean_meta:
                 original_v = float(clean_meta.get("valence", 0.5))
                 shift = (q_valence - 0.5) * 0.2  # ±0.1 max shift
                 clean_meta["valence"] = max(0.0, min(1.0, original_v + shift))
-            summary = await dehydrator.dehydrate(strip_wikilinks(bucket["content"]), clean_meta)
-            summary_tokens = count_tokens_approx(summary)
-            if token_used + summary_tokens > max_tokens:
+
+            # --- Feel/dream: skip dehydration, show raw text ---
+            if bucket_type in ("feel", "dream"):
+                snippet = raw_content[:300]
+                if len(raw_content) > 300:
+                    snippet += "..."
+                output = f"[{bucket_type}]\n{snippet}"
+            else:
+                summary = await dehydrator.dehydrate(raw_content, clean_meta)
+                # Append raw excerpt for texture / 附原文片段保留质感
+                first_line = raw_content.split('\n')[0][:80]
+                if first_line and first_line not in summary:
+                    summary += f"\n> {first_line}"
+                output = summary
+
+            output_tokens = count_tokens_approx(output)
+            if token_used + output_tokens > max_tokens:
                 break
             await bucket_mgr.touch(bucket["id"])
             if bucket.get("vector_match"):
-                summary = f"[语义关联] [bucket_id:{bucket['id']}] {summary}"
+                output = f"[语义关联] [bucket_id:{bucket['id']}] {output}"
             else:
-                summary = f"[bucket_id:{bucket['id']}] {summary}"
-            results.append(summary)
-            token_used += summary_tokens
+                output = f"[bucket_id:{bucket['id']}] {output}"
+            results.append(output)
+            token_used += output_tokens
         except Exception as e:
             logger.warning(f"Failed to dehydrate search result / 检索结果脱水失败: {e}")
             continue
@@ -843,6 +946,9 @@ async def hold(
     auto_arousal = analysis["arousal"]
     auto_tags = analysis["tags"]
     suggested_name = analysis.get("suggested_name", "")
+    # --- Fallback name: use first 10 chars of content if analyze didn't return a name ---
+    if not suggested_name or not suggested_name.strip():
+        suggested_name = content.strip()[:10].replace("\n", " ")
 
     # --- User-supplied valence/arousal takes priority over analyze() result ---
     # --- 用户显式传入的 valence/arousal 优先，analyze() 结果作为 fallback ---

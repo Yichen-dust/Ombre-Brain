@@ -18,7 +18,7 @@ services:
       - "18001:8000"                        # Local debug port (optional) / 本地调试端口
     environment:
       - OMBRE_API_KEY=${OMBRE_API_KEY}      # From .env file / 从 .env 文件读取
-      - OMBRE_TRANSPORT=streamable-http     # Claude.ai requires streamable-http
+      - OMBRE_TRANSPORT=sse     # Claude.ai requires streamable-http
       - OMBRE_BUCKETS_DIR=/data             # Container-internal bucket path / 容器内路径
     volumes:
       # Mount your Obsidian vault (or any host directory) for persistent storage.
@@ -33,6 +33,7 @@ services:
       #   OMBRE_HOST_VAULT_DIR=~/Library/Mobile Documents/iCloud~md~obsidian/Documents/Obsidian Vault/Ombre Brain
       - ${OMBRE_HOST_VAULT_DIR:-./buckets}:/data
       - ./config.yaml:/app/config.yaml
+      - ./ext_data:/app/ext_data
 
   # Cloudflare Tunnel (optional) — expose to public internet
   # Cloudflare Tunnel（可选）— 暴露到公网
